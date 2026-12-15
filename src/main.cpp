@@ -1,5 +1,3 @@
-#include "mod/MyMod.h"
-
+#include "mod/FastExpMod.hpp"
 #include <pl/Mod.hpp>
-
-PL_REGISTER_MOD(clange_me::ClangeMeMod, clange_me::ClangeMeMod::instance());
+PL_REGISTER_MOD(fast_exp::FastExpMod, fast_exp::FastExpMod::instance());
