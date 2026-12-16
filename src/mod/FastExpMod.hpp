@@ -1,9 +1,9 @@
 #pragma once
 
 #include <pl/Mod.hpp>
-#include <string_view>
 
 namespace fast_exp {
+
 class FastExpMod {
 public:
     static FastExpMod& instance();
@@ -17,4 +17,5 @@ public:
 private:
     ll::mod::NativeMod& self;
 };
+
 }
