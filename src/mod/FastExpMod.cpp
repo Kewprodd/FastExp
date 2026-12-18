@@ -13,7 +13,7 @@
 
 namespace fast_exp {
 namespace {
-using UseItemFn = bool (*)(void*, void*, std::uint32_t);
+using UseItemFn = std::uint64_t (*)(void*, void*, std::uint32_t);
 UseItemFn gameModeUseItemOriginal = nullptr;
 UseItemFn survivalModeUseItemOriginal = nullptr;
 std::uintptr_t gameModeUseItemAddress = 0;
@@ -48,9 +48,16 @@ void writeItemSnapshot(const char* hookName, void* item, std::uint32_t mode) {
     if (index >= 100 || !item) return;
 
     const auto* stack = reinterpret_cast<const volatile std::uint8_t*>(item);
-    const auto objectRaw = reinterpret_cast<std::uintptr_t>(
+    // ItemStackBase::mItem is a shared-counter pointer at +0x08.
+    // The actual Item* is the first pointer stored inside that counter.
+    const auto counterRaw = reinterpret_cast<std::uintptr_t>(
         *reinterpret_cast<void* const volatile*>(
-            reinterpret_cast<const volatile std::uint8_t*>(item) + 8));
+            reinterpret_cast<const volatile std::uint8_t*>(item) + 0x08));
+    std::uintptr_t itemObjectRaw = 0;
+    if (plausibleTaggedPointer(counterRaw)) {
+        itemObjectRaw = reinterpret_cast<std::uintptr_t>(
+            *reinterpret_cast<void* const volatile*>(counterRaw));
+    }
 
     std::lock_guard<std::mutex> lock(fileMutex);
     std::ofstream out(diagnosticFile, std::ios::app);
@@ -61,10 +68,18 @@ void writeItemSnapshot(const char* hookName, void* item, std::uint32_t mode) {
         << " mode=0x" << mode << " stack_bytes=";
     dumpBytes(out, stack, 64);
 
-    out << " item_object=0x" << objectRaw << " object_bytes=";
-    if (plausibleTaggedPointer(objectRaw)) {
-        // Keep the original tagged pointer for the memory access.
-        const auto* object = reinterpret_cast<const volatile std::uint8_t*>(objectRaw);
+    out << " shared_counter=0x" << counterRaw << " counter_bytes=";
+    if (plausibleTaggedPointer(counterRaw)) {
+        const auto* counter = reinterpret_cast<const volatile std::uint8_t*>(counterRaw);
+        dumpBytes(out, counter, 16);
+    } else {
+        out << "INVALID_OR_NULL";
+    }
+    out << " item_object=0x" << itemObjectRaw << " item_bytes=";
+    if (plausibleTaggedPointer(itemObjectRaw)) {
+        // The item pointer is read from SharedCounterPointer (+0x00).
+        // Keep its original ARM64 top-byte tag for the memory access.
+        const auto* object = reinterpret_cast<const volatile std::uint8_t*>(itemObjectRaw);
         dumpBytes(out, object, 128);
     } else {
         out << "INVALID_OR_NULL";
@@ -73,13 +88,13 @@ void writeItemSnapshot(const char* hookName, void* item, std::uint32_t mode) {
     out.flush();
 }
 
-bool gameModeUseItemDetour(void* gameMode, void* item, std::uint32_t mode) {
+std::uint64_t gameModeUseItemDetour(void* gameMode, void* item, std::uint32_t mode) {
     writeItemSnapshot("GameMode::useItem", item, mode);
-    return gameModeUseItemOriginal ? gameModeUseItemOriginal(gameMode, item, mode) : false;
+    return gameModeUseItemOriginal ? gameModeUseItemOriginal(gameMode, item, mode) : 0;
 }
-bool survivalModeUseItemDetour(void* gameMode, void* item, std::uint32_t mode) {
+std::uint64_t survivalModeUseItemDetour(void* gameMode, void* item, std::uint32_t mode) {
     writeItemSnapshot("SurvivalMode::useItem", item, mode);
-    return survivalModeUseItemOriginal ? survivalModeUseItemOriginal(gameMode, item, mode) : false;
+    return survivalModeUseItemOriginal ? survivalModeUseItemOriginal(gameMode, item, mode) : 0;
 }
 
 bool installUseItemHook(std::uintptr_t address, void* detour, void** original,
@@ -115,7 +130,7 @@ bool FastExpMod::enable() {
     {
         std::lock_guard<std::mutex> lock(fileMutex);
         std::ofstream out(diagnosticFile, std::ios::trunc);
-        if (out) out << "Fast Exp ItemStack + tagged Item object diagnostic; first 100 calls\n";
+        if (out) out << "Fast Exp ItemStack -> shared counter -> Item object diagnostic; first 100 calls\n";
     }
     loggedCalls.store(0, std::memory_order_relaxed);
 
@@ -130,7 +145,7 @@ bool FastExpMod::enable() {
         reinterpret_cast<void*>(&survivalModeUseItemDetour),
         reinterpret_cast<void**>(&survivalModeUseItemOriginal), "SurvivalMode::useItem", self.getLogger());
 
-    self.getLogger().info("Fast Exp tagged-pointer diagnostic enabled; dump: {}", diagnosticFile.string());
+    self.getLogger().info("Fast Exp ItemStack shared-counter dereference diagnostic enabled; dump: {}", diagnosticFile.string());
     return installed;
 }
 bool FastExpMod::disable() {
