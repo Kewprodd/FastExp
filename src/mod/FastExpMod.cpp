@@ -27,8 +27,14 @@ constexpr std::string_view kGameModeUseItemPattern =
 constexpr std::string_view kSurvivalModeUseItemPattern =
     "? ? ? 39 ? ? ? 34 ? ? ? ? ? ? ? 39 ? ? ? 34 ? ? ? A9 FD 03 00 91 E1 03 1F 2A ? ? ? ? E0 03 1F 2A ? ? ? A8 C0 03 5F D6 ? ? ? ? ? ? ? 39";
 
-bool plausiblePointer(std::uintptr_t p) {
-    return p >= 0x10000 && p <= 0x0000FFFFFFFFFFFFULL && (p % alignof(void*) == 0);
+// Android ARM64 may use the top byte for a memory tag (TBI/MTE).
+// Validate the address with the tag removed, but keep the original tagged
+// pointer for the actual read so that a valid MTE tag is preserved.
+bool plausibleTaggedPointer(std::uintptr_t tagged) {
+    const std::uintptr_t address = tagged & 0x00FFFFFFFFFFFFFFULL;
+    return address >= 0x10000 &&
+           address <= 0x0000FFFFFFFFFFFFULL &&
+           (address % alignof(void*) == 0);
 }
 
 void dumpBytes(std::ostream& out, const volatile std::uint8_t* p, std::size_t n) {
@@ -42,8 +48,9 @@ void writeItemSnapshot(const char* hookName, void* item, std::uint32_t mode) {
     if (index >= 100 || !item) return;
 
     const auto* stack = reinterpret_cast<const volatile std::uint8_t*>(item);
-    const auto objectPtr = *reinterpret_cast<void* const volatile*>(
-        reinterpret_cast<const volatile std::uint8_t*>(item) + 8);
+    const auto objectRaw = reinterpret_cast<std::uintptr_t>(
+        *reinterpret_cast<void* const volatile*>(
+            reinterpret_cast<const volatile std::uint8_t*>(item) + 8));
 
     std::lock_guard<std::mutex> lock(fileMutex);
     std::ofstream out(diagnosticFile, std::ios::app);
@@ -54,10 +61,10 @@ void writeItemSnapshot(const char* hookName, void* item, std::uint32_t mode) {
         << " mode=0x" << mode << " stack_bytes=";
     dumpBytes(out, stack, 64);
 
-    out << " item_object=0x" << reinterpret_cast<std::uintptr_t>(objectPtr)
-        << " object_bytes=";
-    if (plausiblePointer(reinterpret_cast<std::uintptr_t>(objectPtr))) {
-        const auto* object = reinterpret_cast<const volatile std::uint8_t*>(objectPtr);
+    out << " item_object=0x" << objectRaw << " object_bytes=";
+    if (plausibleTaggedPointer(objectRaw)) {
+        // Keep the original tagged pointer for the memory access.
+        const auto* object = reinterpret_cast<const volatile std::uint8_t*>(objectRaw);
         dumpBytes(out, object, 128);
     } else {
         out << "INVALID_OR_NULL";
@@ -108,7 +115,7 @@ bool FastExpMod::enable() {
     {
         std::lock_guard<std::mutex> lock(fileMutex);
         std::ofstream out(diagnosticFile, std::ios::trunc);
-        if (out) out << "Fast Exp ItemStack + Item object diagnostic; first 100 calls\n";
+        if (out) out << "Fast Exp ItemStack + tagged Item object diagnostic; first 100 calls\n";
     }
     loggedCalls.store(0, std::memory_order_relaxed);
 
@@ -123,7 +130,7 @@ bool FastExpMod::enable() {
         reinterpret_cast<void*>(&survivalModeUseItemDetour),
         reinterpret_cast<void**>(&survivalModeUseItemOriginal), "SurvivalMode::useItem", self.getLogger());
 
-    self.getLogger().info("Fast Exp item-object diagnostic enabled; dump: {}", diagnosticFile.string());
+    self.getLogger().info("Fast Exp tagged-pointer diagnostic enabled; dump: {}", diagnosticFile.string());
     return installed;
 }
 bool FastExpMod::disable() {
