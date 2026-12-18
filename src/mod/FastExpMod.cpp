@@ -10,6 +10,7 @@
 #include <fstream>
 #include <iomanip>
 #include <mutex>
+#include <string_view>
 
 namespace fast_exp {
 namespace {
@@ -76,13 +77,29 @@ void writeItemSnapshot(const char* hookName, void* item, std::uint32_t mode) {
         out << "INVALID_OR_NULL";
     }
     out << " item_object=0x" << itemObjectRaw << " item_bytes=";
+    std::uintptr_t vtableRaw = 0;
     if (plausibleTaggedPointer(itemObjectRaw)) {
         // The item pointer is read from SharedCounterPointer (+0x00).
         // Keep its original ARM64 top-byte tag for the memory access.
         const auto* object = reinterpret_cast<const volatile std::uint8_t*>(itemObjectRaw);
         dumpBytes(out, object, 128);
+        vtableRaw = reinterpret_cast<std::uintptr_t>(
+            *reinterpret_cast<void* const volatile*>(object));
     } else {
         out << "INVALID_OR_NULL";
+    }
+
+    // Read-only vtable snapshot around Item's cooldown virtuals. No entries
+    // are called or modified in this diagnostic build.
+    out << " vtable=0x" << vtableRaw;
+    if (plausibleTaggedPointer(vtableRaw)) {
+        const auto* vtable = reinterpret_cast<const volatile std::uintptr_t*>(vtableRaw);
+        for (std::size_t offset = 0x330; offset <= 0x370; offset += sizeof(void*)) {
+            out << " vt[0x" << offset << "]=0x" << std::hex
+                << vtable[offset / sizeof(void*)];
+        }
+    } else {
+        out << " vtable_entries=INVALID_OR_NULL";
     }
     out << '\n';
     out.flush();
@@ -130,7 +147,7 @@ bool FastExpMod::enable() {
     {
         std::lock_guard<std::mutex> lock(fileMutex);
         std::ofstream out(diagnosticFile, std::ios::trunc);
-        if (out) out << "Fast Exp ItemStack -> shared counter -> Item object diagnostic; first 100 calls\n";
+        if (out) out << "Fast Exp ItemStack and Item vtable diagnostic; read-only slots 0x330..0x370; first 100 calls\n";
     }
     loggedCalls.store(0, std::memory_order_relaxed);
 
