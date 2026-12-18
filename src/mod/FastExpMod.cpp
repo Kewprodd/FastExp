@@ -3,67 +3,113 @@
 #include <pl/memory/Hook.hpp>
 #include <pl/memory/Signature.hpp>
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <mutex>
-#include <string>
-#include <string_view>
 
 namespace fast_exp {
 namespace {
-// ItemStackBase::startCooldown(Player&, SharedTypes::ItemCooldownType) const
-// ItemCooldownType has uint8_t underlying type in the Bedrock SDK.
-using StartCooldownFn = void (*)(const void*, void*, std::uint8_t);
-using GetRawNameIdFn = std::string (*)(const void*);
-
-StartCooldownFn startCooldownOriginal = nullptr;
-GetRawNameIdFn getRawNameId = nullptr;
-std::uintptr_t startCooldownAddress = 0;
+using UseItemFn = std::uint64_t (*)(void*, void*, std::uint32_t);
+UseItemFn gameModeUseItemOriginal = nullptr;
+UseItemFn survivalModeUseItemOriginal = nullptr;
+std::uintptr_t gameModeUseItemAddress = 0;
+std::uintptr_t survivalModeUseItemAddress = 0;
+std::atomic<unsigned> loggedCalls{0};
+std::mutex fileMutex;
 std::filesystem::path diagnosticFile;
-std::mutex logMutex;
-std::atomic<unsigned> logged{0};
 
-// Verified against the supplied Minecraft 1.26.60.4 arm64-v8a libminecraftpe.so.
-// ItemStackBase::startCooldown entry: file/RVA 0x1077088c, unique exact match.
-constexpr std::string_view kStartCooldownPattern =
-    "FD 7B BD A9 F5 0B 00 F9 F4 4F 02 A9 FD 03 00 91 "
-    "08 04 40 F9 F4 03 00 AA E8 01 00 B4 00 01 40 F9 "
-    "A0 01 00 B4 08 00 40 F9 F3 03 02 2A F5 03 01 AA "
-    "08 A9 41 F9 00 01 3F D6 1F 1C 00 72 61 01 00 54";
+constexpr std::string_view kGameModeUseItemPattern =
+    "? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 FD 03 00 91 ? ? ? D1 57 D0 3B D5 F4 03 00 AA E0 03 00 91";
+constexpr std::string_view kSurvivalModeUseItemPattern =
+    "? ? ? 39 ? ? ? 34 ? ? ? ? ? ? ? 39 ? ? ? 34 ? ? ? A9 FD 03 00 91 E1 03 1F 2A ? ? ? ? E0 03 1F 2A ? ? ? A8 C0 03 5F D6 ? ? ? ? ? ? ? 39";
 
-// ItemStackBase::getRawNameId() -> std::string, unique match at 0x10775aac.
-constexpr std::string_view kGetRawNameIdPattern =
-    "? ? ? A9 ? ? ? A9 FD 03 00 91 F3 03 08 AA "
-    "? ? ? F9 ? ? ? A9 ? ? ? F9 ? ? ? B4 ? ? ? F9";
-
-void logLine(const std::string& line) {
-    const unsigned n = logged.fetch_add(1, std::memory_order_relaxed);
-    if (n >= 40 || diagnosticFile.empty()) return;
-    std::lock_guard<std::mutex> lock(logMutex);
-    std::ofstream out(diagnosticFile, std::ios::app);
-    if (out) out << line << '\n';
+// Android ARM64 may use the top byte for a memory tag (TBI/MTE).
+// Validate the address with the tag removed, but keep the original tagged
+// pointer for the actual read so that a valid MTE tag is preserved.
+bool plausibleTaggedPointer(std::uintptr_t tagged) {
+    const std::uintptr_t address = tagged & 0x00FFFFFFFFFFFFFFULL;
+    return address >= 0x10000 &&
+           address <= 0x0000FFFFFFFFFFFFULL &&
+           (address % alignof(void*) == 0);
 }
 
-bool isExperienceBottle(const void* stack, std::string& name) {
-    if (!stack || !getRawNameId) return false;
-    name = getRawNameId(stack);
-    return name == "minecraft:experience_bottle" || name == "experience_bottle";
+void dumpBytes(std::ostream& out, const volatile std::uint8_t* p, std::size_t n) {
+    for (std::size_t i = 0; i < n; ++i)
+        out << std::setw(2) << std::setfill('0') << std::hex
+            << static_cast<unsigned>(p[i]);
 }
 
-void startCooldownDetour(const void* stack, void* player, std::uint8_t type) {
-    std::string name;
-    if (isExperienceBottle(stack, name)) {
-        logLine("SKIPPED cooldown for " + name + " type=" + std::to_string(type));
-        return;
+void writeItemSnapshot(const char* hookName, void* item, std::uint32_t mode) {
+    const unsigned index = loggedCalls.fetch_add(1, std::memory_order_relaxed);
+    if (index >= 100 || !item) return;
+
+    const auto* stack = reinterpret_cast<const volatile std::uint8_t*>(item);
+    // ItemStackBase::mItem is a shared-counter pointer at +0x08.
+    // The actual Item* is the first pointer stored inside that counter.
+    const auto counterRaw = reinterpret_cast<std::uintptr_t>(
+        *reinterpret_cast<void* const volatile*>(
+            reinterpret_cast<const volatile std::uint8_t*>(item) + 0x08));
+    std::uintptr_t itemObjectRaw = 0;
+    if (plausibleTaggedPointer(counterRaw)) {
+        itemObjectRaw = reinterpret_cast<std::uintptr_t>(
+            *reinterpret_cast<void* const volatile*>(counterRaw));
     }
 
-    if (!name.empty())
-        logLine("PASSED cooldown for " + name + " type=" + std::to_string(type));
+    std::lock_guard<std::mutex> lock(fileMutex);
+    std::ofstream out(diagnosticFile, std::ios::app);
+    if (!out) return;
 
-    if (startCooldownOriginal)
-        startCooldownOriginal(stack, player, type);
+    out << "call=" << std::dec << index << " hook=" << hookName
+        << " stack=0x" << std::hex << reinterpret_cast<std::uintptr_t>(item)
+        << " mode=0x" << mode << " stack_bytes=";
+    dumpBytes(out, stack, 64);
+
+    out << " shared_counter=0x" << counterRaw << " counter_bytes=";
+    if (plausibleTaggedPointer(counterRaw)) {
+        const auto* counter = reinterpret_cast<const volatile std::uint8_t*>(counterRaw);
+        dumpBytes(out, counter, 16);
+    } else {
+        out << "INVALID_OR_NULL";
+    }
+    out << " item_object=0x" << itemObjectRaw << " item_bytes=";
+    if (plausibleTaggedPointer(itemObjectRaw)) {
+        // The item pointer is read from SharedCounterPointer (+0x00).
+        // Keep its original ARM64 top-byte tag for the memory access.
+        const auto* object = reinterpret_cast<const volatile std::uint8_t*>(itemObjectRaw);
+        dumpBytes(out, object, 128);
+    } else {
+        out << "INVALID_OR_NULL";
+    }
+    out << '\n';
+    out.flush();
+}
+
+std::uint64_t gameModeUseItemDetour(void* gameMode, void* item, std::uint32_t mode) {
+    writeItemSnapshot("GameMode::useItem", item, mode);
+    return gameModeUseItemOriginal ? gameModeUseItemOriginal(gameMode, item, mode) : 0;
+}
+std::uint64_t survivalModeUseItemDetour(void* gameMode, void* item, std::uint32_t mode) {
+    writeItemSnapshot("SurvivalMode::useItem", item, mode);
+    return survivalModeUseItemOriginal ? survivalModeUseItemOriginal(gameMode, item, mode) : 0;
+}
+
+bool installUseItemHook(std::uintptr_t address, void* detour, void** original,
+                        const char* name, pl::log::Logger& logger) {
+    if (!address) {
+        logger.warn("Fast Exp diagnostic: {} signature not found", name);
+        return false;
+    }
+    const int result = pl::memory::hook(reinterpret_cast<void*>(address), detour, original);
+    if (result != 0) {
+        logger.error("Fast Exp diagnostic: hook failed for {} (code {})", name, result);
+        return false;
+    }
+    logger.info("Fast Exp diagnostic: hooked {} at 0x{:x}", name, address);
+    return true;
 }
 } // namespace
 
@@ -71,67 +117,47 @@ FastExpMod& FastExpMod::instance() {
     static FastExpMod mod;
     return mod;
 }
-
 FastExpMod::FastExpMod() : self(*ll::mod::NativeMod::current()) {}
 
 bool FastExpMod::load() {
-    self.getLogger().info("Fast Exp cooldown hook test loaded.");
+    self.getLogger().info("Fast Exp item-object diagnostic build loaded.");
     return true;
 }
-
 bool FastExpMod::enable() {
     std::error_code ec;
     std::filesystem::create_directories(self.getDataDir(), ec);
-    diagnosticFile = self.getDataDir() / "fast_exp_cooldown_test.txt";
+    diagnosticFile = self.getDataDir() / "fast_exp_item_dump.txt";
     {
-        std::lock_guard<std::mutex> lock(logMutex);
+        std::lock_guard<std::mutex> lock(fileMutex);
         std::ofstream out(diagnosticFile, std::ios::trunc);
-        if (out) out << "Fast Exp: XP bottle cooldown hook test\n";
+        if (out) out << "Fast Exp ItemStack -> shared counter -> Item object diagnostic; first 100 calls\n";
     }
-    logged.store(0, std::memory_order_relaxed);
+    loggedCalls.store(0, std::memory_order_relaxed);
 
-    const auto nameAddress = pl::memory::resolveSignature(kGetRawNameIdPattern, "libminecraftpe.so");
-    startCooldownAddress = pl::memory::resolveSignature(kStartCooldownPattern, "libminecraftpe.so");
+    gameModeUseItemAddress = pl::memory::resolveSignature(kGameModeUseItemPattern, "libminecraftpe.so");
+    survivalModeUseItemAddress = pl::memory::resolveSignature(kSurvivalModeUseItemPattern, "libminecraftpe.so");
 
-    if (!nameAddress) {
-        self.getLogger().error("Fast Exp: ItemStackBase::getRawNameId signature not found; hook not installed.");
-        return false;
-    }
-    if (!startCooldownAddress) {
-        self.getLogger().error("Fast Exp: ItemStackBase::startCooldown signature not found; hook not installed.");
-        return false;
-    }
+    bool installed = false;
+    installed |= installUseItemHook(gameModeUseItemAddress,
+        reinterpret_cast<void*>(&gameModeUseItemDetour),
+        reinterpret_cast<void**>(&gameModeUseItemOriginal), "GameMode::useItem", self.getLogger());
+    installed |= installUseItemHook(survivalModeUseItemAddress,
+        reinterpret_cast<void*>(&survivalModeUseItemDetour),
+        reinterpret_cast<void**>(&survivalModeUseItemOriginal), "SurvivalMode::useItem", self.getLogger());
 
-    getRawNameId = reinterpret_cast<GetRawNameIdFn>(nameAddress);
-    const int result = pl::memory::hook(
-        reinterpret_cast<void*>(startCooldownAddress),
-        reinterpret_cast<void*>(&startCooldownDetour),
-        reinterpret_cast<void**>(&startCooldownOriginal));
-
-    if (result != 0) {
-        self.getLogger().error("Fast Exp: startCooldown hook failed (code {}).", result);
-        startCooldownAddress = 0;
-        startCooldownOriginal = nullptr;
-        return false;
-    }
-
-    self.getLogger().info(
-        "Fast Exp: XP bottle cooldown hook installed (startCooldown=0x{:x}, getRawNameId=0x{:x}).",
-        startCooldownAddress, nameAddress);
-    return true;
+    self.getLogger().info("Fast Exp ItemStack shared-counter dereference diagnostic enabled; dump: {}", diagnosticFile.string());
+    return installed;
 }
-
 bool FastExpMod::disable() {
-    if (startCooldownAddress && startCooldownOriginal) {
-        pl::memory::unhook(
-            reinterpret_cast<void*>(startCooldownAddress),
-            reinterpret_cast<void*>(&startCooldownDetour));
-    }
-    startCooldownOriginal = nullptr;
-    getRawNameId = nullptr;
-    startCooldownAddress = 0;
+    if (gameModeUseItemAddress && gameModeUseItemOriginal)
+        pl::memory::unhook(reinterpret_cast<void*>(gameModeUseItemAddress), reinterpret_cast<void*>(&gameModeUseItemDetour));
+    if (survivalModeUseItemAddress && survivalModeUseItemOriginal)
+        pl::memory::unhook(reinterpret_cast<void*>(survivalModeUseItemAddress), reinterpret_cast<void*>(&survivalModeUseItemDetour));
+    gameModeUseItemOriginal = nullptr;
+    survivalModeUseItemOriginal = nullptr;
+    gameModeUseItemAddress = 0;
+    survivalModeUseItemAddress = 0;
     return true;
 }
-
 bool FastExpMod::unload() { return disable(); }
-} // namespace fast_exp
+}
