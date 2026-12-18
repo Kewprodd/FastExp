@@ -13,9 +13,7 @@
 
 namespace fast_exp {
 namespace {
-
 using UseItemFn = bool (*)(void*, void*, std::uint32_t);
-
 UseItemFn gameModeUseItemOriginal = nullptr;
 UseItemFn survivalModeUseItemOriginal = nullptr;
 std::uintptr_t gameModeUseItemAddress = 0;
@@ -29,42 +27,52 @@ constexpr std::string_view kGameModeUseItemPattern =
 constexpr std::string_view kSurvivalModeUseItemPattern =
     "? ? ? 39 ? ? ? 34 ? ? ? ? ? ? ? 39 ? ? ? 34 ? ? ? A9 FD 03 00 91 E1 03 1F 2A ? ? ? ? E0 03 1F 2A ? ? ? A8 C0 03 5F D6 ? ? ? ? ? ? ? 39";
 
+bool plausiblePointer(std::uintptr_t p) {
+    return p >= 0x10000 && p <= 0x0000FFFFFFFFFFFFULL && (p % alignof(void*) == 0);
+}
+
+void dumpBytes(std::ostream& out, const volatile std::uint8_t* p, std::size_t n) {
+    for (std::size_t i = 0; i < n; ++i)
+        out << std::setw(2) << std::setfill('0') << std::hex
+            << static_cast<unsigned>(p[i]);
+}
+
 void writeItemSnapshot(const char* hookName, void* item, std::uint32_t mode) {
     const unsigned index = loggedCalls.fetch_add(1, std::memory_order_relaxed);
     if (index >= 100 || !item) return;
 
-    // ItemStack is the second argument of both verified useItem functions.
-    // Capture only a short prefix for offline layout identification.
-    std::array<std::uint8_t, 64> bytes{};
-    const auto* source = reinterpret_cast<const volatile std::uint8_t*>(item);
-    for (std::size_t i = 0; i < bytes.size(); ++i) bytes[i] = source[i];
+    const auto* stack = reinterpret_cast<const volatile std::uint8_t*>(item);
+    const auto objectPtr = *reinterpret_cast<void* const volatile*>(
+        reinterpret_cast<const volatile std::uint8_t*>(item) + 8);
 
     std::lock_guard<std::mutex> lock(fileMutex);
     std::ofstream out(diagnosticFile, std::ios::app);
     if (!out) return;
-    out << "call=" << index << " hook=" << hookName
-        << " item=0x" << std::hex << reinterpret_cast<std::uintptr_t>(item)
-        << " mode=0x" << mode << " bytes=";
-    for (const auto byte : bytes) {
-        out << std::setw(2) << std::setfill('0') << std::hex
-            << static_cast<unsigned>(byte);
+
+    out << "call=" << std::dec << index << " hook=" << hookName
+        << " stack=0x" << std::hex << reinterpret_cast<std::uintptr_t>(item)
+        << " mode=0x" << mode << " stack_bytes=";
+    dumpBytes(out, stack, 64);
+
+    out << " item_object=0x" << reinterpret_cast<std::uintptr_t>(objectPtr)
+        << " object_bytes=";
+    if (plausiblePointer(reinterpret_cast<std::uintptr_t>(objectPtr))) {
+        const auto* object = reinterpret_cast<const volatile std::uint8_t*>(objectPtr);
+        dumpBytes(out, object, 128);
+    } else {
+        out << "INVALID_OR_NULL";
     }
-    out << std::dec << '\n';
+    out << '\n';
     out.flush();
 }
 
 bool gameModeUseItemDetour(void* gameMode, void* item, std::uint32_t mode) {
     writeItemSnapshot("GameMode::useItem", item, mode);
-    return gameModeUseItemOriginal
-        ? gameModeUseItemOriginal(gameMode, item, mode)
-        : false;
+    return gameModeUseItemOriginal ? gameModeUseItemOriginal(gameMode, item, mode) : false;
 }
-
 bool survivalModeUseItemDetour(void* gameMode, void* item, std::uint32_t mode) {
     writeItemSnapshot("SurvivalMode::useItem", item, mode);
-    return survivalModeUseItemOriginal
-        ? survivalModeUseItemOriginal(gameMode, item, mode)
-        : false;
+    return survivalModeUseItemOriginal ? survivalModeUseItemOriginal(gameMode, item, mode) : false;
 }
 
 bool installUseItemHook(std::uintptr_t address, void* detour, void** original,
@@ -81,21 +89,18 @@ bool installUseItemHook(std::uintptr_t address, void* detour, void** original,
     logger.info("Fast Exp diagnostic: hooked {} at 0x{:x}", name, address);
     return true;
 }
-
 } // namespace
 
 FastExpMod& FastExpMod::instance() {
     static FastExpMod mod;
     return mod;
 }
-
 FastExpMod::FastExpMod() : self(*ll::mod::NativeMod::current()) {}
 
 bool FastExpMod::load() {
-    self.getLogger().info("Fast Exp diagnostic build loaded.");
+    self.getLogger().info("Fast Exp item-object diagnostic build loaded.");
     return true;
 }
-
 bool FastExpMod::enable() {
     std::error_code ec;
     std::filesystem::create_directories(self.getDataDir(), ec);
@@ -103,46 +108,34 @@ bool FastExpMod::enable() {
     {
         std::lock_guard<std::mutex> lock(fileMutex);
         std::ofstream out(diagnosticFile, std::ios::trunc);
-        if (out) out << "Fast Exp ItemStack diagnostic; first 100 useItem calls\n";
+        if (out) out << "Fast Exp ItemStack + Item object diagnostic; first 100 calls\n";
     }
+    loggedCalls.store(0, std::memory_order_relaxed);
 
     gameModeUseItemAddress = pl::memory::resolveSignature(kGameModeUseItemPattern, "libminecraftpe.so");
     survivalModeUseItemAddress = pl::memory::resolveSignature(kSurvivalModeUseItemPattern, "libminecraftpe.so");
 
     bool installed = false;
-    installed |= installUseItemHook(
-        gameModeUseItemAddress,
+    installed |= installUseItemHook(gameModeUseItemAddress,
         reinterpret_cast<void*>(&gameModeUseItemDetour),
-        reinterpret_cast<void**>(&gameModeUseItemOriginal),
-        "GameMode::useItem", self.getLogger());
-    installed |= installUseItemHook(
-        survivalModeUseItemAddress,
+        reinterpret_cast<void**>(&gameModeUseItemOriginal), "GameMode::useItem", self.getLogger());
+    installed |= installUseItemHook(survivalModeUseItemAddress,
         reinterpret_cast<void*>(&survivalModeUseItemDetour),
-        reinterpret_cast<void**>(&survivalModeUseItemOriginal),
-        "SurvivalMode::useItem", self.getLogger());
+        reinterpret_cast<void**>(&survivalModeUseItemOriginal), "SurvivalMode::useItem", self.getLogger());
 
-    self.getLogger().info("Fast Exp diagnostic enabled; item dump: {}", diagnosticFile.string());
+    self.getLogger().info("Fast Exp item-object diagnostic enabled; dump: {}", diagnosticFile.string());
     return installed;
 }
-
 bool FastExpMod::disable() {
-    if (gameModeUseItemAddress && gameModeUseItemOriginal) {
-        pl::memory::unhook(reinterpret_cast<void*>(gameModeUseItemAddress),
-                           reinterpret_cast<void*>(&gameModeUseItemDetour));
-    }
-    if (survivalModeUseItemAddress && survivalModeUseItemOriginal) {
-        pl::memory::unhook(reinterpret_cast<void*>(survivalModeUseItemAddress),
-                           reinterpret_cast<void*>(&survivalModeUseItemDetour));
-    }
+    if (gameModeUseItemAddress && gameModeUseItemOriginal)
+        pl::memory::unhook(reinterpret_cast<void*>(gameModeUseItemAddress), reinterpret_cast<void*>(&gameModeUseItemDetour));
+    if (survivalModeUseItemAddress && survivalModeUseItemOriginal)
+        pl::memory::unhook(reinterpret_cast<void*>(survivalModeUseItemAddress), reinterpret_cast<void*>(&survivalModeUseItemDetour));
     gameModeUseItemOriginal = nullptr;
     survivalModeUseItemOriginal = nullptr;
     gameModeUseItemAddress = 0;
     survivalModeUseItemAddress = 0;
     return true;
 }
-
-bool FastExpMod::unload() {
-    return disable();
-}
-
+bool FastExpMod::unload() { return disable(); }
 }
